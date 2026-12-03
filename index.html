@@ -349,9 +349,21 @@ function message(r){
   const feedbackText=v=>({'More fluent':'played more fluently','More familiar':'became more familiar with the music','Better note recognition':'recognised the notes more quickly','Better rhythm':'played with better rhythmic accuracy','Better accuracy':'played more accurately','Better expression':'played more expressively'})[v]||'';
   const matching=(key)=>positives.filter(x=>x.key===key);
   const add=(title,unit,sec,key,exam)=>{const pos=matching(key);sections.push({title,unit,progress:progressDetails(sec.progress),rawProgress:sec.progress||[],improve:details(sec.improve),detailNotes:sec.detailNotes||{},noteDetails:sec.noteDetails||{},hands:handsText(sec.hands),positive:unique(pos.map(x=>feedbackText(x.feedback))).join(' and '),rhythmDetails:sec.rhythmDetails||[],articulationDetails:sec.articulationDetails||[],teachingNote:String(sec.teachingNote||'').trim(),exam})};
-  for(const book of r.general||[])for(const sec of book.sections||[])add(book.book,sec.bars?'pages '+tidy(sec.bars):'',sec,'book|'+book.book+'|'+(sec.bars||'').trim().toLowerCase(),false);
+  // Normalize teacher-entered page labels before composing parent-facing sentences.
+  const cleanPage=x=>String(x??'').trim().replace(/^(?:(?:pages?|pgs?)\.?\s*[:.]?\s*)+/i,'').replace(/^\.+\s*/,'').trim();
+  const isMultiplePages=x=>/[-–,]|\b(?:to|and)\b/i.test(x);
+  const generalPage=x=>{const value=cleanPage(x);return value?(isMultiplePages(value)?'pages ':'page ')+value:''};
+  const examLocation=x=>{
+    const raw=String(x??'').trim();if(!raw)return 'Whole Song';
+    if(/^(?:lines?|bars?)\b/i.test(raw))return raw.replace(/^(line|bar)\b/i,(_,word)=>word[0].toUpperCase()+word.slice(1));
+    const value=cleanPage(raw);
+    if(!value)return 'Whole Song';
+    if(/^\d+\s*[-–]\s*\d+$/.test(value)&&!/^pages?\b/i.test(raw))return 'Bars '+value;
+    return (isMultiplePages(value)?'pages ':'page ')+value;
+  };
+  for(const book of r.general||[])for(const sec of book.sections||[])add(book.book,generalPage(sec.bars),sec,'book|'+book.book+'|'+(sec.bars||'').trim().toLowerCase(),false);
   for(const sec of r.skills||[])add('Technique and exercises','',sec,'',false);
-  for(const piece of r.exam||[])for(const sec of piece.sections||[])add(`${piece.name}`,sec.bars?tidy(sec.bars):'Whole Song',sec,'exam|'+piece.id+'|'+(sec.bars||'').trim().toLowerCase(),true);
+  for(const piece of r.exam||[])for(const sec of piece.sections||[])add(`${piece.name}`,examLocation(sec.bars),sec,'exam|'+piece.id+'|'+(sec.bars||'').trim().toLowerCase(),true);
   const name=r.studentName||'your child';
   const sentences=[`Hi! Here's a quick update on ${name}'s piano lesson 😊`];
   const used=new Set();
@@ -450,15 +462,14 @@ function message(r){
     grouped.get(groupKey).push(sec);
   }
   const scopeLabel=(sec)=>{
-    const raw=String(sec.unit||'').replace(/^pages?\s+/i,'').trim();
+    const raw=String(sec.unit||'').trim();
     if(!raw||raw==='Whole Song')return '';
     if(sec.exam){
       if(/^lines?\b/i.test(raw))return raw.replace(/^line\b/i,'Lines');
       if(/^bars?\b/i.test(raw))return raw.replace(/^bar\b/i,'Bars');
-      if(/^\d+\s*[-–]\s*\d+$/.test(raw))return 'Bars '+raw;
-      return raw;
+      return raw.replace(/^pages?\b/i,word=>word[0].toUpperCase()+word.slice(1));
     }
-    return 'Page'+(/\d+\s*[-–]\s*\d+/.test(raw)?'s':'')+' '+raw;
+    return raw.replace(/^pages?\b/i,word=>word[0].toUpperCase()+word.slice(1));
   };
   for(const entries of grouped.values()){
     const single=entries.length===1;
