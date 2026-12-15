@@ -352,7 +352,8 @@ function message(r){
     group.sections.push({
       unit,exam,hands:handsText(sec.hands),rawProgress:sec.progress||[],
       needsNoteRecognition:improve.includes('Note recognition'),
-      improve:details(improve.filter(value=>value!=='Note recognition')),
+      needsContinuousPlaying:improve.includes('Playing without stopping'),
+      improve:details(improve.filter(value=>!['Note recognition','Playing without stopping'].includes(value))),
       detailNotes:sec.detailNotes||{},noteDetails:sec.noteDetails||{},
       positive:sec.positive||[],rhythmDetails:sec.rhythmDetails||[],
       teachingNote:String(sec.teachingNote||'').trim()
@@ -360,8 +361,14 @@ function message(r){
   };
   const location=x=>String(x??'').trim();
   for(const book of r.general||[]){
-    const bookGroup=group('book|'+book.book,book.book);
-    for(const sec of book.sections||[])add(bookGroup,location(sec.bars),sec,false);
+    for(const sec of book.sections||[]){
+      const unit=location(sec.bars);
+      // Older records can store a song title in the page or section field.
+      const genericTitle=/^(?:(?:christmas|holiday)\s+)?(?:songs?|pieces?)$/i.test(book.book.trim());
+      const isLocation=/^(?:(?:pages?|pp?\.?|lines?|bars?|measures?|mm?\.?|sections?|parts?|verses?|chorus|intro|outro|first|last|whole|entire|\d)\b|[A-Z]$)/i.test(unit);
+      if(genericTitle&&unit&&!isLocation)add(group('book|'+book.book+'|'+unit,unit),'',sec,false);
+      else add(group('book|'+book.book,book.book),unit,sec,false);
+    }
   }
   for(const sec of r.skills||[])add(group('skills','Technique and exercises'),'',sec,false);
   for(const piece of r.exam||[]){
@@ -379,7 +386,6 @@ function message(r){
     const started=progress.includes('Started learning');
     const newPiece=!sec.exam&&progress.includes('Started a new piece');
     const completed=progress.includes('Completed');
-    const learned=progress.some(x=>x.startsWith('Learned ')||x.startsWith('Introduced '));
     const scope=unit||'this piece';
     // Combine the selected scope, hand(s), and ABRSM focus into one classroom sentence.
     // A blank bars field means the whole piece, not an invented section.
@@ -399,20 +405,45 @@ function message(r){
       const base=action==='played'?`We played ${playedScope}${hands}`:action==='reviewed'?`We reviewed ${playedScope}${hands}`:action==='completed'?`We completed ${playedScope}${hands}`:`We started learning ${playedScope}${hands}`;
       lines.push(`${base}${focus} today.`);
     }else{
+      const noteNames=action=>{
+        const clefs=['Treble Clef','Bass Clef'].flatMap(clef=>{
+          const notes=unique(sec.noteDetails[action+' · '+clef]||[]);
+          return notes.length?[`${format(notes)} in the ${clef.toLowerCase()}`]:[];
+        });
+        return clefs.length?format(clefs):'';
+      };
+      const learning=new Map([
+        ['Learned a new note', ['learned', noteNames('Learned a new note')||'a new note']],
+        ['Reviewed previously learned notes', ['reviewed',noteNames('Reviewed previously learned notes')||'the notes we’ve learned so far']],
+        ...['Learned a new rhythm','Reviewed a rhythm'].map(action=>{
+          const values=unique(sec.noteDetails[action]||[]).map(value=>value.toLowerCase());
+          const verb=action==='Learned a new rhythm'?'learned':'reviewed';
+          return [action,[verb,values.length?format(values):verb==='learned'?'a new rhythm':'a rhythm we’ve learned']];
+        })
+      ]);
+      const activities=progress.flatMap(action=>{
+        const activity=learning.get(action);
+        if(activity)return [activity.join(' ')];
+        if(action.startsWith('Learned ')||action.startsWith('Introduced '))return [action.charAt(0).toLowerCase()+action.slice(1)];
+        return [];
+      });
       if(newPiece)lines.push(`Today, we started learning a new piece${hands}.`);
-      else if(reviewed)lines.push(scope?`We reviewed ${scope}${hands} today.`:`We reviewed this piece${hands} today.`);
-      else if(started)lines.push(scope?`We started learning ${scope}${hands} today.`:`We started learning this piece${hands} today.`);
-      else if(completed)lines.push(scope?`We completed ${scope}${hands} today.`:`We completed this piece${hands} today.`);
-      else if(learned){
-        const topics=progress.filter(x=>x.startsWith('Learned ')||x.startsWith('Introduced ')).map(x=>x.replace(/^(Learned|Introduced) (a |an )?/,'').toLowerCase());
-        lines.push(`We worked on ${format(topics)} today.`);
-        if(unit)lines.push(`We played ${scope}${hands}.`);
-      }else if(unit||sec.hands)lines.push(`We played ${scope}${hands} today.`);
-      else if(progress.includes('Continued practising'))lines.push(`We played this piece${hands} today.`);
+      else if(reviewed)lines.push(`We reviewed ${scope}${hands} today.`);
+      else if(started)lines.push(`We started learning ${scope}${hands} today.`);
+      else if(completed)lines.push(`We completed ${scope}${hands} today.`);
+      if(activities.length){
+        const addHands=sec.hands&&!newPiece&&!reviewed&&!started&&!completed&&!progress.includes('Introduced hands together');
+        const phrases=addHands?[...activities,`played${hands}`]:activities;
+        lines.push(`We ${format(phrases)} today.`);
+      }else if(!newPiece&&!reviewed&&!started&&!completed){
+        if(sec.hands)lines.push(`We played${hands} today.`);
+        else if(unit||progress.includes('Continued practising'))lines.push(`We played this piece today.`);
+      }
     }
     const praise=feedbackSentence(sec.positive);
     if(praise)lines.push(praise);
-    if(sec.needsNoteRecognition)lines.push(`${name} takes a little time to recognise the notes and sometimes needs reminders.`);
+    if(sec.needsNoteRecognition)lines.push(`${name} is not very familiar with the notes on the page yet.`);
+    if(sec.needsContinuousPlaying)lines.push('Try to keep the music flowing without stopping.');
     // Parent-facing articulation: interpret the optional short note instead of appending internal labels.
     const articulationNote=String((sec.detailNotes||{}).Articulation||'').trim();
     const articulationSelected=(sec.improve||'').includes('connecting and separating notes clearly') ||
@@ -430,8 +461,6 @@ function message(r){
       // Unknown shorthand: preserve teacher intent, never guess its meaning.
       return 'Articulation note for teacher review: '+raw.replace(/[.!?]+$/,'')+'.';
     };
-    const noteDetail=Object.entries(sec.noteDetails||{}).filter(([,v])=>v?.length).map(([k,v])=>`${k}: ${v.join(', ')}`);
-    if(noteDetail.length)lines.push(`Notes covered: ${noteDetail.join('; ')}.`);
     const hasRhythm=(sec.rhythmDetails||[]).length>0;
     // Avoid repeating the generic rhythm category when a specific rhythm is selected.
     let improvement=(sec.improve||'').replace(/(?:,?\s*(?:and\s+)?)?connecting and separating notes clearly(?:,?\s*(?:and\s+)?)?/g,' ').replace(/(?:,?\s*(?:and\s+)?)?articulation(?:,?\s*(?:and\s+)?)?/gi,' ');
