@@ -15,19 +15,35 @@ export default async function handler(req,res){
   if(!user.id||user.is_anonymous)return res.status(401).json({error:'Authenticated teacher required'});
   const endpoint=url+'/rest/v1/teacher_data';
   if(req.method==='GET'){
-   const response=await fetch(endpoint+'?teacher_id=eq.'+encodeURIComponent(user.id)+'&select=students,lessons',{headers});
+   const response=await fetch(endpoint+'?teacher_id=eq.'+encodeURIComponent(user.id)+'&select=students,lessons,updated_at',{headers});
    if(!response.ok)throw Error('Database read failed ('+response.status+')');
    const rows=await response.json();
    if(!rows.length)return res.status(404).json({error:'No cloud data yet'});
-   return res.status(200).json({students:rows[0].students,integratedLessons:rows[0].lessons});
+   return res.status(200).json({students:rows[0].students,integratedLessons:rows[0].lessons,version:rows[0].updated_at??null});
   }
   const state=typeof req.body==='string'?JSON.parse(req.body):req.body;
   if(!state||!Array.isArray(state.students)||!Array.isArray(state.integratedLessons))return res.status(400).json({error:'Invalid PracticePal state'});
-  const response=await fetch(endpoint+'?on_conflict=teacher_id',{
-   method:'POST',headers:{...headers,'Content-Type':'application/json',Prefer:'resolution=merge-duplicates,return=minimal'},
-   body:JSON.stringify({teacher_id:user.id,students:state.students,lessons:state.integratedLessons,updated_at:new Date().toISOString()})
+  if(!Object.hasOwn(state,'version'))return res.status(428).json({error:'Reload PracticePal before saving'});
+  const previous=state.version;
+  if(previous!==null&&(typeof previous!=='string'||!Number.isFinite(Date.parse(previous))))return res.status(400).json({error:'Invalid cloud version'});
+  const updatedAt=new Date(Math.max(Date.now(),previous===null?0:Date.parse(previous)+1)).toISOString();
+  const row={students:state.students,lessons:state.integratedLessons,updated_at:updatedAt};
+  const filter=previous===null?'is.null':'eq.'+encodeURIComponent(previous);
+  const writeHeaders={...headers,'Content-Type':'application/json',Prefer:'return=representation'};
+  const response=await fetch(endpoint+'?teacher_id=eq.'+encodeURIComponent(user.id)+'&updated_at='+filter+'&select=updated_at',{
+   method:'PATCH',headers:writeHeaders,body:JSON.stringify(row)
   });
   if(!response.ok)throw Error('Database save failed ('+response.status+')');
-  return res.status(200).json({ok:true});
+  let saved=await response.json();
+  if(!saved.length&&previous===null){
+   const inserted=await fetch(endpoint+'?on_conflict=teacher_id&select=updated_at',{
+    method:'POST',headers:{...writeHeaders,Prefer:'resolution=ignore-duplicates,return=representation'},
+    body:JSON.stringify({teacher_id:user.id,...row})
+   });
+   if(!inserted.ok)throw Error('Database create failed ('+inserted.status+')');
+   saved=await inserted.json();
+  }
+  if(!saved.length)return res.status(409).json({error:'Cloud data changed. Reload before saving again.'});
+  return res.status(200).json({ok:true,version:saved[0].updated_at});
  }catch(error){console.error('PracticePal data error:',error);return res.status(500).json({error:'Cloud data unavailable'})}
 }
