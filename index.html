@@ -22,7 +22,7 @@ let originalCloudState=null,db={students:[],lessons:[]},cloudReady=false,cloudEr
 let authConfig=null,session=null,saveQueue=Promise.resolve();
 const SESSION_KEY='practicepal_supabase_session_v1';
 function normalizeState(raw) {
-  const students=(raw?.students||[]).map(s=>({
+  const students=(raw?.students||[]).filter(s=>!s.deletedAt).map(s=>({
     ...s,id:String(s.id),level:s.level||'Beginner',
     exam:s.exam==='ABRSM 2027–28'?'ABRSM':'none',
     grade:String(s.abrsmGrade||s.grade||'1'),
@@ -71,7 +71,7 @@ async function authenticate(mode){
 }
 async function signOut(){
  if(session?.access_token){try{await authRequest('logout',{method:'POST',headers:{Authorization:'Bearer '+session.access_token}})}catch(e){console.warn('Sign out request:',e.message)}}
- storeSession(null);db={students:[],lessons:[]};originalCloudState=null;cloudReady=false;studentId='';editId=null;lessonOwnerId='';showAuth();setAuthMessage('Signed out.');
+ storeSession(null);db={students:[],lessons:[]};originalCloudState=null;cloudReady=false;studentId='';historyStudentId='';editId=null;lessonOwnerId='';showAuth();setAuthMessage('Signed out.');
 }
 async function startAuth(){
  showAuth();
@@ -94,7 +94,7 @@ async function bootCloud(){
  try{
   const r=await authorizedFetch('/api/data',{cache:'no-store'});
   if(r.ok){originalCloudState=await r.json();db=normalizeState(originalCloudState);cloudReady=true;document.getElementById('syncStatus').textContent='Cloud connected'}
-  else if(r.status===404){cloudReady=true;originalCloudState={students:[],integratedLessons:[]};document.getElementById('syncStatus').textContent='Cloud ready · no saved profiles'}
+  else if(r.status===404){cloudReady=true;originalCloudState={students:[],integratedLessons:[],version:null};document.getElementById('syncStatus').textContent='Cloud ready · no saved profiles'}
   else throw Error('Cloud returned '+r.status);
  }catch(e){cloudError=true;document.getElementById('syncStatus').textContent='Cloud unavailable · saving disabled';document.getElementById('dataNotice').textContent='Cloud data could not be verified. Do not enter student information until connected.'}
  render();
@@ -115,43 +115,98 @@ async function loadCalendar(){
 const uid=()=>Math.random().toString(36).slice(2,10);
 let page='students',editId=null,studentId='',lesson={general:[],skills:[blank()],exam:{},examFeedback:{},examMethod:''},examPiece='';
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const save=()=>{
- if(!cloudReady){document.getElementById('syncStatus').textContent='Not saved · cloud unavailable';alert('Cloud unavailable. Changes have NOT been saved.');return}
- const old=originalCloudState||{};
- const originals=new Map((old.students||[]).map(s=>[String(s.id),s]));
- const students=db.students.map(s=>{
-   const previous=originals.get(String(s.id))||{};
-   const updated={...previous,name:s.name,level:s.level,books:s.books,methods:s.methods};
-   updated.id=previous.id??s.id;
-   updated.exam=s.exam==='ABRSM'?'ABRSM 2027–28':'None';
-   updated.abrsmGrade=s.exam==='ABRSM'?s.grade:null;
-   updated.abrsmPieces=s.exam==='ABRSM'?(s.pieces||[]).map(id=>{
-     const p=(catalog[s.grade]||[]).find(x=>x.id===id);
-     return p?id+' '+p.name:id;
-   }):[];
-   updated.abrsmPiece=updated.abrsmPieces[0]||null;
-   updated.lessons=previous.lessons||[];
-   return updated;
+const save=(state=db,deletedStudentId=null)=>{
+ const status=document.getElementById('syncStatus');
+ if(!cloudReady){
+  status.textContent='Not saved · cloud unavailable';
+  alert('Cloud unavailable. Changes have NOT been saved.');
+  return Promise.resolve(false);
+ }
+ const snapshot=structuredClone(state);
+ status.textContent='Saving to cloud…';
+ // Wait for the previous write before reading its cloud metadata.
+ saveQueue=saveQueue.then(async()=>{
+   const old=originalCloudState||{};
+   const originals=new Map((old.students||[]).map(s=>[String(s.id),s]));
+   const students=snapshot.students.map(s=>{
+     const previous=originals.get(String(s.id))||{};
+     const updated={...previous,name:s.name,level:s.level,books:s.books,methods:s.methods};
+     updated.id=previous.id??s.id;
+     updated.exam=s.exam==='ABRSM'?'ABRSM 2027–28':'None';
+     updated.abrsmGrade=s.exam==='ABRSM'?s.grade:null;
+     updated.abrsmPieces=s.exam==='ABRSM'?(s.pieces||[]).map(id=>{
+       const p=(catalog[s.grade]||[]).find(x=>x.id===id);
+       return p?id+' '+p.name:id;
+     }):[];
+     updated.abrsmPiece=updated.abrsmPieces[0]||null;
+     updated.lessons=previous.lessons||[];
+     return updated;
+   });
+   // Keep deleted profiles out of the active roster while retaining older lesson records.
+   const archived=(old.students||[]).flatMap(s=>{
+     if(s.deletedAt)return [s];
+     return String(s.id)===deletedStudentId?[{...s,deletedAt:new Date().toISOString()}]:[];
+   });
+   const payload={...old,version:old.version??null,students:[...students,...archived],integratedLessons:snapshot.lessons,
+     selectedProfileId:students.find(s=>String(s.id)===String(old.selectedProfileId))?.id??students[0]?.id??null};
+   const response=await authorizedFetch('/api/data',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+   if(response.status===409||response.status===428){
+    status.textContent='Cloud conflict · reload required';
+    alert('Cloud data was updated elsewhere. Copy your current message if needed, then reload PracticePal before saving again.');
+    return false;
+   }
+   if(!response.ok)throw Error('Cloud save failed ('+response.status+')');
+   const saved=await response.json();
+   if(typeof saved.version!=='string')throw Error('Cloud version unavailable');
+   originalCloudState={...payload,version:saved.version};
+   status.textContent='Cloud saved';
+   return true;
+ }).catch(error=>{
+   console.error(error);
+   status.textContent='Cloud save failed · retry required';
+   alert(deletedStudentId===null?'Cloud save failed. Please do not close the page until the issue is resolved.':'The deletion could not be confirmed. The student is still shown. You can try again.');
+   return false;
  });
- const payload={...old,students,integratedLessons:db.lessons,selectedProfileId:old.selectedProfileId??(students[0]?.id||null)};
- document.getElementById('syncStatus').textContent='Saving to cloud…';
- // Serialize saves to prevent older requests overwriting newer updates.
- saveQueue=saveQueue.catch(()=>{}).then(async()=>{
-   const r=await authorizedFetch('/api/data',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-   if(!r.ok)throw Error('Cloud save failed ('+r.status+')');
-   originalCloudState=payload;document.getElementById('syncStatus').textContent='Cloud saved';
- }).catch(e=>{console.error(e);document.getElementById('syncStatus').textContent='Cloud save failed · retry required';alert('Cloud save failed. Please do not close the page until the issue is resolved.')});
-};const student=()=>db.students.find(s=>s.id===studentId);
+ return saveQueue;
+};
+const student=()=>db.students.find(s=>s.id===studentId);
 function tab(x){page=x;render()}function render(){['Students','Lesson','History'].forEach(t=>$('#tab'+t).classList.toggle('active',page===t.toLowerCase()));if(page==='students')studentsUI();if(page==='lesson')lessonUI();if(page==='history')historyUI()}
-function studentsUI(){let s=db.students.find(x=>x.id===editId);window.profileMethods=[...(s?.methods||[])];$('#view').innerHTML=`<div class="card"><h2>${s?'Edit Student':'New Student'}</h2><div class="grid"><div><label>Name</label><input id="name" value="${esc(s?.name||'')}"></div><div><label>Level</label><select id="level"><option>Beginner</option><option>Intermediate</option><option>Advanced</option></select></div><div><label>Exam</label><select id="exam"><option value="none">None</option><option value="ABRSM">ABRSM 2027–28</option></select></div><div><label>ABRSM Grade</label><select id="grade">${Object.keys(catalog).map(g=>`<option value="${g}">Grade ${g}</option>`).join('')}</select></div></div><label>Books (one per line)</label><textarea id="books" placeholder="Piano Adventures&#10;Alfred">${esc((s?.books||[]).join('\n'))}</textarea><label>Teacher's Preferred Practice Methods</label><p class="muted">Select reusable methods; weekly lessons will let you choose which were actually assigned.</p><div class="chips" id="profileMethodChips"></div><div class="row"><input id="customMethod" style="flex:1;min-width:180px" placeholder="Add your own method"><button onclick="addCustomMethod()">+ Add method</button></div><div id="pieceProfile"></div><div class="row"><button class="primary" onclick="saveStudent()">Save Student</button><button onclick="editId=null;render()">Clear / New</button></div></div><div class="card"><h2>Saved Students</h2>${db.students.map(x=>`<div class="section row"><span><b>${esc(x.name)}</b> · ${esc(x.level)} ${x.exam==='ABRSM'?'· Grade '+x.grade+' · '+(x.pieces||[]).length+' pieces':''}</span><button onclick="editId='${x.id}';render()">Edit</button></div>`).join('')||'<p class="muted">No students yet.</p>'}</div>`;$('#level').value=s?.level||'Beginner';$('#exam').value=s?.exam||'none';$('#grade').value=s?.grade||'1';window.profilePieces=[...(s?.pieces||[])];$('#grade').onchange=()=>{window.profilePieces=[];renderProfilePieces()};$('#exam').onchange=renderProfilePieces;renderProfilePieces();renderProfileMethods()}
+function studentsUI(){let s=db.students.find(x=>x.id===editId);window.profileMethods=[...(s?.methods||[])];$('#view').innerHTML=`<div class="card"><h2>${s?'Edit Student':'New Student'}</h2><div class="grid"><div><label>Name</label><input id="name" value="${esc(s?.name||'')}"></div><div><label>Level</label><select id="level"><option>Beginner</option><option>Intermediate</option><option>Advanced</option></select></div><div><label>Exam</label><select id="exam"><option value="none">None</option><option value="ABRSM">ABRSM 2027–28</option></select></div><div><label>ABRSM Grade</label><select id="grade">${Object.keys(catalog).map(g=>`<option value="${g}">Grade ${g}</option>`).join('')}</select></div></div><label>Books (one per line)</label><textarea id="books" placeholder="Piano Adventures&#10;Alfred">${esc((s?.books||[]).join('\n'))}</textarea><label>Teacher's Preferred Practice Methods</label><p class="muted">Select reusable methods; weekly lessons will let you choose which were actually assigned.</p><div class="chips" id="profileMethodChips"></div><div class="row"><input id="customMethod" style="flex:1;min-width:180px" placeholder="Add your own method"><button onclick="addCustomMethod()">+ Add method</button></div><div id="pieceProfile"></div><div class="row"><button class="primary" onclick="saveStudent()">Save Student</button><button onclick="editId=null;render()">Clear / New</button></div></div><div class="card"><h2>Saved Students</h2>${db.students.map(x=>`<div class="section row"><span><b>${esc(x.name)}</b> · ${esc(x.level)} ${x.exam==='ABRSM'?'· Grade '+x.grade+' · '+(x.pieces||[]).length+' pieces':''}</span><div class="row"><button onclick="editId='${x.id}';render()">Edit</button><button type="button" class="danger" onclick="deleteStudent(${esc(JSON.stringify(x.id))})">Delete Student</button></div></div>`).join('')||'<p class="muted">No students yet.</p>'}</div>`;$('#level').value=s?.level||'Beginner';$('#exam').value=s?.exam||'none';$('#grade').value=s?.grade||'1';window.profilePieces=[...(s?.pieces||[])];$('#grade').onchange=()=>{window.profilePieces=[];renderProfilePieces()};$('#exam').onchange=renderProfilePieces;renderProfilePieces();renderProfileMethods()}
 
 function renderProfilePieces(){const on=$('#exam').value==='ABRSM';$('#grade').disabled=!on;$('#pieceProfile').innerHTML=on?`<label>Exam pieces (select all being prepared)</label><div class="chips">${catalog[$('#grade').value].map(p=>`<button class="chip ${profilePieces.includes(p.id)?'on':''}" onclick="toggleProfilePiece('${p.id}')">${p.id} · ${esc(p.name)}</button>`).join('')}</div><p class="muted">Piece names and teaching tags are draft data pending verification.</p>`:''}
 function toggleProfilePiece(id){profilePieces=profilePieces.includes(id)?profilePieces.filter(x=>x!==id):[...profilePieces,id];renderProfilePieces()}
-function saveStudent(){const name=$('#name').value.trim();if(!name)return alert('Enter student name.');const s={id:editId||String(Math.max(0,...db.students.map(x=>Number(x.id)||0))+1),name,level:$('#level').value,exam:$('#exam').value,grade:$('#grade').value,pieces:$('#exam').value==='ABRSM'?profilePieces:[],books:$('#books').value.split('\n').map(x=>x.trim()).filter(Boolean),methods:[...profileMethods]};if(editId)db.students=db.students.map(x=>x.id===editId?{...x,...s}:x);else db.students.push(s);save();studentId=s.id;editId=null;ensureLessonOwner();render()}
+function saveStudent(){const name=$('#name').value.trim();if(!name)return alert('Enter student name.');const s={id:editId||String(Math.max(0,...db.students.map(x=>Number(x.id)||0),...(originalCloudState?.students||[]).map(x=>Number(x.id)||0),...db.lessons.map(x=>Number(x.studentId)||0))+1),name,level:$('#level').value,exam:$('#exam').value,grade:$('#grade').value,pieces:$('#exam').value==='ABRSM'?profilePieces:[],books:$('#books').value.split('\n').map(x=>x.trim()).filter(Boolean),methods:[...profileMethods]};if(editId)db.students=db.students.map(x=>x.id===editId?{...x,...s}:x);else db.students.push(s);save();if(!studentId)studentId=s.id;editId=null;ensureLessonOwner();render()}
+
+function finishStudentDeletion(id){
+ if(editId===id)editId=null;
+ if(historyStudentId===id)historyStudentId='';
+ if(studentId===id){
+  studentId='';
+  ensureLessonOwner();
+ }
+ render();
+}
+async function deleteStudent(id){
+ const profile=db.students.find(s=>s.id===id);
+ const shell=$('#appShell');
+ if(!profile||shell.inert)return;
+ if(!confirm(`Delete ${profile.name}’s student profile? Saved lesson updates will be kept.`))return;
+ const remaining=db.students.filter(s=>s.id!==id);
+ shell.inert=true;
+ try{
+  if(await save({...db,students:remaining},id)){
+   db.students=remaining;
+   finishStudentDeletion(id);
+  }
+ }finally{
+  shell.inert=false;
+ }
+}
 
 function blank(){return{id:uid(),bars:'',hands:[],progress:[],improve:[],rhythmDetails:[],articulationDetails:[],detailNotes:{},noteDetails:{},positive:[],teachingNote:''}}function activeSections(){return lesson.exam[examPiece]||[]}
 let activeGeneralBook='';
 let lessonOwnerId='';
+let historyStudentId='';
 function ensureLessonOwner(){
  const current=String(studentId||'');
  if(lessonOwnerId!==current){
@@ -163,7 +218,18 @@ function ensureLessonOwner(){
 }
 
 function resetLesson(){lessonOwnerId=String(studentId||'');activeGeneralBook='';lesson={general:[],skills:[blank()],exam:{},examFeedback:{},examMethod:''};skillsExpanded=false;examPiece='';methodSelection=[];extraMethods=[''];planDays='';planTimes='';render()}
-function lessonUI(){ensureLessonOwner();const s=student();$('#view').innerHTML=`<div class="card"><h2>Lesson Update</h2><label>Student</label><select id="lessonStudent"><option value="">Select student</option>${db.students.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select><div id="lessonBody"></div></div>`;$('#lessonStudent').value=s?.id||'';$('#lessonStudent').onchange=()=>{studentId=$('#lessonStudent').value;resetLesson()};if(!s){$('#lessonBody').innerHTML='<p class="muted">Create or select a student to begin.</p>';return}$('#lessonBody').innerHTML=`<div class="lesson-zone general-zone"><h3>Books / Pieces · ${esc(s.level)}</h3><p class="muted">Select a book to edit. Switching books keeps all lesson details. Use Remove only if you want to delete a book from this lesson.</p><div class="chips">${(s.books||[]).map(b=>`<button class="chip ${activeGeneralBook===b?'on':''}" onclick="toggleBook(${JSON.stringify(b).replace(/"/g,'&quot;')})">${esc(b)}${lesson.general.some(x=>x.book===b)?' ✓':''}</button>`).join('')}</div><div id="generalSections"></div><div id="skillsSection"></div></div>${s.exam==='ABRSM'?`<div class="lesson-zone exam-zone"><h3>ABRSM EXAM · Grade ${s.grade}</h3><p class="muted">Piece-specific tags are drafts pending official verification.</p><div class="chips">${(s.pieces||[]).map(id=>{const p=catalog[s.grade].find(x=>x.id===id);return `<button class="chip ${examPiece===id?'on':''}" onclick="choosePiece('${id}')">${id} · ${esc(p?.name||id)}</button>`}).join('')||'<span class="muted">Select exam pieces in Student Profile first.</span>'}</div><div id="examSections"></div></div>`:''}<div class="lesson-zone shared-zone"><h3>HOME PRACTICE · Whole Lesson</h3><label>Practice Method · select what you assigned today</label><div class="chips" id="lessonMethods">${(s.methods||[]).map(methodChip).join('')||'<span class="muted">Set preferred methods in Student Profile.</span>'}</div><label>Other practice methods · this lesson only (optional)</label><p class="muted">Enter only instructions you actually assigned. Add as many as needed; these do not change Student Profile.</p><div id="extraMethodRows"></div><button type="button" onclick="addExtraMethod()">+ Add another method</button><h3>Practice Plan (optional)</h3><p class="muted">Leave either field blank if not assigned. The preview uses local formatting and does not invent days or repetitions.</p><div class="grid"><div><label>Days per week</label><select id="days"><option value="">Not specified</option>${Array.from({length:7},(_,i)=>`<option value="${i+1}">${i+1} day${i?'s':''}</option>`).join('')}</select></div><div><label>Repetitions</label><select id="times"><option value="">Not specified</option>${[1,2,3,4,5,6,8,10].map(v=>`<option value="${v}">${v} time${v>1?'s':''}</option>`).join('')}</select></div></div></div><div class="row"><button class="primary" onclick="saveLesson()">Save Lesson</button><button onclick="preview()">Preview WhatsApp</button><button onclick="resetLesson()">Reset</button></div><h3>Parent-friendly WhatsApp preview</h3><div id="preview" class="preview muted">Preview will appear here.</div><button onclick="copyPreview()">Copy message</button>`;$('#days').value=planDays;$('#times').value=planTimes;$('#days').onchange=e=>planDays=e.target.value;$('#times').onchange=e=>planTimes=e.target.value;if($('#examMethod')){$('#examMethod').value=lesson.examMethod;$('#examMethod').oninput=e=>lesson.examMethod=e.target.value}renderGeneral();renderExam();renderExtraMethods()}
+function lessonUI(){ensureLessonOwner();const s=student();$('#view').innerHTML=`<div class="card"><h2>Lesson Update</h2><label>Student</label><select id="lessonStudent"><option value="">Select student</option>${db.students.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select><div id="lessonBody"></div></div>`;$('#lessonStudent').value=s?.id||'';$('#lessonStudent').onchange=event=>{
+ const next=event.target.value;
+ if(next===studentId)return;
+ const draft=collect();
+ if(draft&&(draft.general.length||draft.exam.length||draft.skills.length||draft.practiceMethods.length||draft.examMethod||draft.planDays||draft.planTimes)
+    &&!confirm('Switch students and discard the unsaved lesson?')){
+   event.target.value=studentId;
+   return;
+ }
+ studentId=next;
+ resetLesson();
+ };if(!s){$('#lessonBody').innerHTML='<p class="muted">Create or select a student to begin.</p>';return}$('#lessonBody').innerHTML=`<div class="lesson-zone general-zone"><h3>Books / Pieces · ${esc(s.level)}</h3><p class="muted">Select a book to edit. Switching books keeps all lesson details. Use Remove only if you want to delete a book from this lesson.</p><div class="chips">${(s.books||[]).map(b=>`<button class="chip ${activeGeneralBook===b?'on':''}" onclick="toggleBook(${JSON.stringify(b).replace(/"/g,'&quot;')})">${esc(b)}${lesson.general.some(x=>x.book===b)?' ✓':''}</button>`).join('')}</div><div id="generalSections"></div><div id="skillsSection"></div></div>${s.exam==='ABRSM'?`<div class="lesson-zone exam-zone"><h3>ABRSM EXAM · Grade ${s.grade}</h3><p class="muted">Piece-specific tags are drafts pending official verification.</p><div class="chips">${(s.pieces||[]).map(id=>{const p=catalog[s.grade].find(x=>x.id===id);return `<button class="chip ${examPiece===id?'on':''}" onclick="choosePiece('${id}')">${id} · ${esc(p?.name||id)}</button>`}).join('')||'<span class="muted">Select exam pieces in Student Profile first.</span>'}</div><div id="examSections"></div></div>`:''}<div class="lesson-zone shared-zone"><h3>HOME PRACTICE · Whole Lesson</h3><label>Practice Method · select what you assigned today</label><div class="chips" id="lessonMethods">${(s.methods||[]).map(methodChip).join('')||'<span class="muted">Set preferred methods in Student Profile.</span>'}</div><label>Other practice methods · this lesson only (optional)</label><p class="muted">Enter only instructions you actually assigned. Add as many as needed; these do not change Student Profile.</p><div id="extraMethodRows"></div><button type="button" onclick="addExtraMethod()">+ Add another method</button><h3>Practice Plan (optional)</h3><p class="muted">Leave either field blank if not assigned. The preview uses local formatting and does not invent days or repetitions.</p><div class="grid"><div><label>Days per week</label><select id="days"><option value="">Not specified</option>${Array.from({length:7},(_,i)=>`<option value="${i+1}">${i+1} day${i?'s':''}</option>`).join('')}</select></div><div><label>Repetitions</label><select id="times"><option value="">Not specified</option>${[1,2,3,4,5,6,8,10].map(v=>`<option value="${v}">${v} time${v>1?'s':''}</option>`).join('')}</select></div></div></div><div class="row"><button class="primary" onclick="saveLesson()">Save Lesson</button><button onclick="preview()">Preview WhatsApp</button><button onclick="resetLesson()">Reset</button></div><h3>Parent-friendly WhatsApp preview</h3><div id="preview" class="preview muted">Preview will appear here.</div><button onclick="copyPreview()">Copy message</button>`;$('#days').value=planDays;$('#times').value=planTimes;$('#days').onchange=e=>planDays=e.target.value;$('#times').onchange=e=>planTimes=e.target.value;if($('#examMethod')){$('#examMethod').value=lesson.examMethod;$('#examMethod').oninput=e=>lesson.examMethod=e.target.value}renderGeneral();renderExam();renderExtraMethods()}
 
 function toggleBook(book){preservePracticeInputs();if(!lesson.general.some(x=>x.book===book))lesson.general.push({book,sections:[blank()]});activeGeneralBook=book;lessonUI()}
 function removeLessonBook(book){preservePracticeInputs();lesson.general=lesson.general.filter(x=>x.book!==book);if(activeGeneralBook===book)activeGeneralBook=lesson.general[0]?.book||'';lessonUI()}
@@ -402,7 +468,7 @@ function message(r){
     const focus=focusPhrases.length?`, focusing on ${format(unique(focusPhrases))}`:'';
     if(sec.exam){
       const action=started?'started learning':reviewed?'reviewed':completed?'completed':'played';
-      const base=action==='played'?`We played ${playedScope}${hands}`:action==='reviewed'?`We reviewed ${playedScope}${hands}`:action==='completed'?`We completed ${playedScope}${hands}`:`We started learning ${playedScope}${hands}`;
+      const base=action==='played'?`We played${hands || " this piece"}`:action==='reviewed'?`We reviewed ${playedScope}${hands}`:action==='completed'?`We completed ${playedScope}${hands}`:`We started learning ${playedScope}${hands}`;
       lines.push(`${base}${focus} today.`);
     }else{
       const noteNames=action=>{
@@ -442,7 +508,7 @@ function message(r){
     }
     const praise=feedbackSentence(sec.positive);
     if(praise)lines.push(praise);
-    if(sec.needsNoteRecognition)lines.push(`${name} is not very familiar with the notes on the page yet.`);
+    if(sec.needsNoteRecognition)lines.push(`${name} is still getting familiar with the notes in this piece.`);
     if(sec.needsContinuousPlaying)lines.push('Try to keep the music flowing without stopping.');
     // Parent-facing articulation: interpret the optional short note instead of appending internal labels.
     const articulationNote=String((sec.detailNotes||{}).Articulation||'').trim();
@@ -506,26 +572,46 @@ function message(r){
   if(String(r.positiveNote||'').trim()){const note=String(r.positiveNote).trim();sentences.push(/[.!?]$/.test(note)?note:note+'.');}
  const methods=unique(r.practiceMethods||[]);
  const METHOD_PHRASES={
-  'Slow practice':'practising slowly',
-  'Small sections':'working on short sections',
-  'Hands separately':'playing hands separately first',
-   'Hands separately, then together':'practising each hand separately first, then putting both hands together',
-  'Clap / count first':'clapping or counting the rhythm first',
-  'Name notes before playing':'naming the notes before playing',
-  'Metronome practice':'using a metronome',
-  'Repeat difficult passages':'repeating the difficult passages',
-  'Rhythm variation':'trying rhythm variations',
-  'Hands together':'practising hands together'
+   
+   'Name notes before playing':'name the notes before playing',
+   'Metronome practice':'use a metronome',
+   'Rhythm variation':'try rhythm variations'
  };
- // When both hand methods are assigned, they describe a sequence, not alternatives.
- const sequentialHands=methods.includes('Hands separately, then together') || (methods.includes('Hands separately') && methods.includes('Hands together'));
- const otherMethods=methods.filter(m=>!['Hands separately','Hands together','Hands separately, then together'].includes(m));
- const familiar=otherMethods.filter(m=>Object.hasOwn(METHOD_PHRASES,m)).map(m=>METHOD_PHRASES[m]);
- if(sequentialHands) familiar.push('practising each hand separately first, then trying both hands together');
- else if(methods.includes('Hands separately')) familiar.push(METHOD_PHRASES['Hands separately']);
- else if(methods.includes('Hands together')) familiar.push(METHOD_PHRASES['Hands together']);
- const custom=otherMethods.filter(m=>!Object.hasOwn(METHOD_PHRASES,m));
- if(familiar.length)sentences.push(`At home, try ${format(familiar)}.`);
+ const handMethods=['Hands separately','Hands together','Hands separately, then together'];
+ const sectionMethods=['Slow practice','Small sections','Repeat difficult passages'];
+ const handsApart=methods.includes('Hands separately');
+ const handsTogether=methods.includes('Hands together');
+ const handSequence=methods.includes('Hands separately, then together')||(handsApart&&handsTogether);
+ const slow=methods.includes('Slow practice');
+ const short=methods.includes('Small sections');
+ const repeat=methods.includes('Repeat difficult passages');
+ const countFirst=methods.includes('Clap / count first');
+ const instructions=[];
+ if(methods.some(method=>sectionMethods.includes(method))){
+   instructions.push(repeat
+     ?`repeat the tricky parts${short?' in short sections':''}${slow?' at a slow tempo':''}`
+     :`practise${slow?' slowly':''}${short?' in short sections':''}`);
+ }
+ instructions.push(...methods.filter(method=>Object.hasOwn(METHOD_PHRASES,method)).map(method=>METHOD_PHRASES[method]));
+ if(!handSequence&&handsApart)instructions.push('practise hands separately');
+ if(!handSequence&&handsTogether)instructions.push('practise hands together');
+ const handInstruction=handSequence?'Practise each hand separately first, then try both hands together.':'';
+ const practice=[];
+ if(instructions.length){
+   const joined=format(instructions);
+   practice.push(countFirst?joined.charAt(0).toLowerCase()+joined.slice(1)+'.':joined.charAt(0).toUpperCase()+joined.slice(1)+'.');
+ }
+ if(handInstruction)practice.push(handInstruction);
+ if(countFirst){
+   const first=practice.shift();
+   practice.unshift(first?'Clap or count the rhythm first, then '+first.charAt(0).toLowerCase()+first.slice(1):'Clap or count the rhythm before playing.');
+ }
+ if(practice.length){
+   const first=practice[0];
+   practice[0]='At home, '+first.charAt(0).toLowerCase()+first.slice(1);
+   sentences.push(practice.join(' '));
+ }
+ const custom=methods.filter(method=>method!=='Clap / count first'&&!handMethods.includes(method)&&!sectionMethods.includes(method)&&!Object.hasOwn(METHOD_PHRASES,method));
  for(const customMethod of custom)sentences.push(`${tidy(customMethod.charAt(0).toUpperCase()+customMethod.slice(1))}.`);
  if(r.exam?.length&&r.examMethod?.trim())sentences.push(`${tidy(r.examMethod)}.`);
  if(r.planDays&&r.planTimes)sentences.push(`Please aim for ${r.planDays} day${Number(r.planDays)===1?'':'s'} a week, ${r.planTimes} repetition${Number(r.planTimes)===1?'':'s'} each time.`);
@@ -536,9 +622,26 @@ function message(r){
 }
 
 function preview(){ensureLessonOwner();const r=collect();$('#preview').textContent=r&&(r.general.length||r.exam.length||(r.skills||[]).length)?message(r):'No lesson details selected. Nothing to generate.'}
-async function copyPreview(){const t=$('#preview')?.textContent||'';if(!t||t.startsWith('No lesson')||t==='Preview will appear here.')return alert('Preview a message first.');try{if(!navigator.clipboard?.writeText)throw Error('Clipboard API unavailable');await navigator.clipboard.writeText(t);alert('Copied!')}catch(e){const input=document.createElement('textarea');input.value=t;input.style.position='fixed';input.style.opacity='0';document.body.appendChild(input);input.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}input.remove();if(ok)alert('Copied!');else{const preview=$('#preview');const range=document.createRange();range.selectNodeContents(preview);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);alert('Message selected. Press Command+C (Mac) or Ctrl+C to copy.')}}}
-function saveLesson(){ensureLessonOwner();const r=collect();if(!r||!(r.general.length||r.exam.length||(r.skills||[]).length))return alert('Select at least one lesson detail. Empty sections are not saved.');db.lessons.unshift(r);save();alert('Lesson saved. Check the sync status before closing this page.');tab('history')}
-function historyUI(){const records=db.lessons.filter(r=>!studentId||String(r.studentId)===String(studentId));$('#view').innerHTML=`<div class="card"><h2>Lesson History</h2><label>Student</label><select id="historyStudent"><option value="">All students</option>${db.students.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>${records.map(r=>`<div class="section"><div class="row"><b>${esc(r.studentName)}</b><span class="muted">${esc(r.date)}</span></div><div class="preview">${esc(message(r))}</div></div>`).join('')||'<p class="muted">No saved lessons.</p>'}</div>`;$('#historyStudent').value=studentId;$('#historyStudent').onchange=()=>{studentId=$('#historyStudent').value;ensureLessonOwner();historyUI()}}
+async function copyPreview(){preview();const t=$('#preview')?.textContent||'';if(!t||t.startsWith('No lesson')||t==='Preview will appear here.')return alert('Preview a message first.');try{if(!navigator.clipboard?.writeText)throw Error('Clipboard API unavailable');await navigator.clipboard.writeText(t);alert('Copied!')}catch(e){const input=document.createElement('textarea');input.value=t;input.style.position='fixed';input.style.opacity='0';document.body.appendChild(input);input.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}input.remove();if(ok)alert('Copied!');else{const preview=$('#preview');const range=document.createRange();range.selectNodeContents(preview);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);alert('Message selected. Press Command+C (Mac) or Ctrl+C to copy.')}}}
+async function saveLesson(){
+ const shell=$('#appShell');
+ if(shell.inert)return;
+ const record=collect();
+ if(!record||!(record.general.length||record.exam.length||record.skills.length))return alert('Select at least one lesson detail. Empty sections are not saved.');
+ const lessons=[record,...db.lessons];
+ shell.inert=true;
+ try{
+  if(!await save({...db,lessons}))return;
+  db.lessons=lessons;
+  historyStudentId=studentId;
+  page='history';
+  resetLesson();
+  alert('Lesson saved.');
+ }finally{
+  shell.inert=false;
+ }
+}
+function historyUI(){const records=db.lessons.filter(r=>!historyStudentId||String(r.studentId)===historyStudentId);$('#view').innerHTML=`<div class="card"><h2>Lesson History</h2><label>Student</label><select id="historyStudent"><option value="">All students</option>${db.students.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>${records.map(r=>`<div class="section"><div class="row"><b>${esc(r.studentName)}</b><span class="muted">${esc(r.date)}</span></div><div class="preview">${esc(message(r))}</div></div>`).join('')||'<p class="muted">No saved lessons.</p>'}</div>`;$('#historyStudent').value=historyStudentId;$('#historyStudent').onchange=()=>{historyStudentId=$('#historyStudent').value;historyUI()}}
 // Authentication is required before rendering student records.
 if(location.protocol==='file:'){
  showAuth();setAuthMessage('Upload this file to your Vercel test deployment to test sign-in.');
